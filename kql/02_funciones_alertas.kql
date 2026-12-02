@@ -1,0 +1,106 @@
+// =====================================================================
+// Reglas de fraude en tiempo real (KQL)
+// Misma lógica y umbrales que simulador/reglas.py, probada con pytest.
+// =====================================================================
+
+// R1 VELOCIDAD: la transacción actual y las 5 anteriores del mismo cliente caben en 10 minutos
+.create-or-alter function with (folder = "reglas", docstring = "6+ transacciones del cliente en 10 min")
+fn_regla_velocidad(ventana: timespan = 1h) {
+    Transacciones
+    | where ts > ago(ventana + 10m)
+    | sort by id_cliente asc, ts asc
+    | extend cli_k = prev(id_cliente, 5), ts_k = prev(ts, 5)
+    | where cli_k == id_cliente and ts - ts_k <= 10m and ts > ago(ventana)
+    | project ts, id_transaccion, id_cliente, monto_pen, canal, patron_simulado,
+              regla = "VELOCIDAD", severidad = "MEDIA",
+              detalle = strcat("6 transacciones en ", tostring(toint((ts - ts_k) / 1s)), " s")
+}
+
+// R2 MONTO_ATIPICO: monto >= 10 veces el promedio de las transacciones ANTERIORES del cliente
+.create-or-alter function with (folder = "reglas", docstring = "Monto 10x el promedio previo del cliente")
+fn_regla_monto_atipico(ventana: timespan = 1h, historia: timespan = 30d) {
+    Transacciones
+    | where ts > ago(historia)
+    | sort by id_cliente asc, ts asc
+    | extend n = row_number(1, id_cliente != prev(id_cliente)),
+             acumulado = row_cumsum(monto_pen, id_cliente != prev(id_cliente))
+    | extend n_prev = n - 1, promedio_prev = (acumulado - monto_pen) / todouble(n - 1)
+    | where ts > ago(ventana) and n_prev >= 2 and monto_pen >= 500 and monto_pen >= 10 * promedio_prev
+    | project ts, id_transaccion, id_cliente, monto_pen, canal, patron_simulado,
+              regla = "MONTO_ATIPICO", severidad = "ALTA",
+              detalle = strcat("S/ ", tostring(round(monto_pen, 2)), " = ", tostring(round(monto_pen / promedio_prev, 1)),
+                               "x su promedio (S/ ", tostring(round(promedio_prev, 2)), ")")
+}
+
+// R3 VIAJE_IMPOSIBLE: velocidad implícita entre dos transacciones seguidas del cliente > 900 km/h
+.create-or-alter function with (folder = "reglas", docstring = "Dos ubicaciones incompatibles en el tiempo")
+fn_regla_viaje_imposible(ventana: timespan = 1h) {
+    Transacciones
+    | where ts > ago(ventana + 1d)
+    | sort by id_cliente asc, ts asc
+    | extend cli_p = prev(id_cliente), lat_p = prev(lat), lon_p = prev(lon), ts_p = prev(ts)
+    | where cli_p == id_cliente and ts > ago(ventana)
+    | extend km = geo_distance_2points(lon_p, lat_p, lon, lat) / 1000.0, horas = (ts - ts_p) / 1h
+    | where horas > 0 and km > 300 and km / horas > 900
+    | project ts, id_transaccion, id_cliente, monto_pen, canal, patron_simulado,
+              regla = "VIAJE_IMPOSIBLE", severidad = "ALTA",
+              detalle = strcat(tostring(toint(km)), " km en ", tostring(toint(horas * 60)), " min (",
+                               tostring(toint(km / horas)), " km/h)")
+}
+
+// R4 CARD_TESTING: 5 montos <= S/ 5 de la misma tarjeta en 10 minutos (prueba de tarjetas robadas)
+.create-or-alter function with (folder = "reglas", docstring = "Ráfaga de micro-montos con la misma tarjeta")
+fn_regla_card_testing(ventana: timespan = 1h) {
+    Transacciones
+    | where ts > ago(ventana + 10m) and monto_pen <= 5
+    | sort by id_tarjeta asc, ts asc
+    | extend tar_k = prev(id_tarjeta, 4), ts_k = prev(ts, 4)
+    | where tar_k == id_tarjeta and ts - ts_k <= 10m and ts > ago(ventana)
+    | project ts, id_transaccion, id_cliente, monto_pen, canal, patron_simulado,
+              regla = "CARD_TESTING", severidad = "ALTA",
+              detalle = strcat("5 micro-montos de la tarjeta ", id_tarjeta, " en ", tostring(toint((ts - ts_k) / 1s)), " s")
+}
+
+// R5 DISPOSITIVO_NUEVO: dispositivo nunca visto + monto alto
+.create-or-alter function with (folder = "reglas", docstring = "Monto alto desde un dispositivo nuevo")
+fn_regla_dispositivo_nuevo(ventana: timespan = 1h) {
+    Transacciones
+    | where ts > ago(ventana) and es_dispositivo_nuevo == true and monto_pen >= 1500
+    | project ts, id_transaccion, id_cliente, monto_pen, canal, patron_simulado,
+              regla = "DISPOSITIVO_NUEVO", severidad = "MEDIA",
+              detalle = strcat("S/ ", tostring(round(monto_pen, 2)), " desde el dispositivo ", device_id)
+}
+
+// Vista unificada: todas las alertas de la ventana
+.create-or-alter function with (folder = "reglas", docstring = "Todas las alertas de fraude de la ventana")
+fn_alertas(ventana: timespan = 1h) {
+    union fn_regla_velocidad(ventana), fn_regla_monto_atipico(ventana), fn_regla_viaje_imposible(ventana),
+          fn_regla_card_testing(ventana), fn_regla_dispositivo_nuevo(ventana)
+    | extend prioridad = case(severidad == "ALTA", 1, 2)
+}
+
+// Una fila por cliente: lo que el analista de fraude ve primero
+.create-or-alter function with (folder = "reglas", docstring = "Clientes en riesgo, ordenados por prioridad")
+fn_clientes_en_riesgo(ventana: timespan = 1h) {
+    fn_alertas(ventana)
+    | summarize reglas = make_set(regla), n_alertas = count(), monto_en_riesgo = sum(monto_pen),
+                ultima_alerta = max(ts), prioridad = min(prioridad)
+      by id_cliente
+    | extend accion = case(prioridad == 1 and array_length(reglas) >= 2, "BLOQUEAR",
+                           prioridad == 1, "LLAMAR AL CLIENTE",
+                           "OTP ADICIONAL")
+    | order by prioridad asc, monto_en_riesgo desc
+}
+
+// Medición de la detección (solo con datos simulados: compara con la etiqueta patron_simulado)
+.create-or-alter function with (folder = "calidad", docstring = "Recall por patrón inyectado")
+fn_recall_por_patron(ventana: timespan = 1h) {
+    let inyectados = Transacciones | where ts > ago(ventana) and patron_simulado != "NORMAL"
+                     | summarize clientes = dcount(id_cliente) by patron_simulado;
+    let detectados = fn_alertas(ventana) | where regla == patron_simulado
+                     | summarize detectados = dcount(id_cliente) by patron_simulado;
+    inyectados
+    | join kind = leftouter detectados on patron_simulado
+    | project patron = patron_simulado, clientes, detectados = coalesce(detectados, long(0)),
+              recall_pct = round(100.0 * coalesce(detectados, long(0)) / clientes, 1)
+}

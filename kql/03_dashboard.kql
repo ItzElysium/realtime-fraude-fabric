@@ -1,0 +1,55 @@
+// =====================================================================
+// Real-Time Dashboard "Fraude en vivo" · una consulta por mosaico
+// Parámetro del dashboard: _ventana (timespan, por defecto 1h). Actualización automática: 30 s.
+// =====================================================================
+
+// [Tarjeta] Transacciones por segundo (último minuto)
+Transacciones
+| where ts > ago(1m)
+| summarize tps = round(count() / 60.0, 1)
+
+// [Tarjeta] Alertas en la ventana
+fn_alertas(_ventana)
+| summarize alertas = count()
+
+// [Tarjeta] Monto en riesgo (S/)
+fn_clientes_en_riesgo(_ventana)
+| summarize monto_en_riesgo = round(sum(monto_en_riesgo), 2)
+
+// [Tarjeta] Latencia de ingesta p95 (segundos) — del evento a estar consultable
+Transacciones
+| where ts > ago(10m)
+| extend latencia_s = (ingestion_time() - ts) / 1s
+| summarize p95 = round(percentile(latencia_s, 95), 1)
+
+// [Línea] Volumen por canal, por minuto (vista materializada)
+mv_volumen_minuto
+| where minuto > ago(_ventana)
+| project minuto, canal, n_tx
+| render timechart
+
+// [Columnas apiladas] Alertas por regla cada 5 minutos
+fn_alertas(_ventana)
+| summarize alertas = count() by bin(ts, 5m), regla
+| render columnchart with (kind = stacked)
+
+// [Tabla] Clientes en riesgo — acción sugerida para el analista
+fn_clientes_en_riesgo(_ventana)
+| project id_cliente, accion, reglas, n_alertas, monto_en_riesgo, ultima_alerta
+| take 50
+
+// [Mapa] Ubicación de las transacciones alertadas
+fn_alertas(_ventana)
+| join kind = inner (Transacciones | where ts > ago(_ventana) | project id_transaccion, lat, lon) on id_transaccion
+| project lon, lat, regla, monto_pen
+| render scatterchart with (kind = map)
+
+// [Tabla] Calidad de la detección con datos simulados (recall por patrón)
+fn_recall_por_patron(_ventana)
+
+// ---------------------------------------------------------------------
+// Consulta para Activator (alerta a Teams / correo)
+// Se dispara cuando aparece un cliente con acción BLOQUEAR en los últimos 5 minutos.
+fn_clientes_en_riesgo(5m)
+| where accion == "BLOQUEAR"
+| project id_cliente, reglas, monto_en_riesgo, ultima_alerta

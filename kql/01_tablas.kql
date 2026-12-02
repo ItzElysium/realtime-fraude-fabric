@@ -1,0 +1,72 @@
+// =====================================================================
+// Eventhouse: eh_fraude · Base KQL: kqldb_fraude
+// Ejecutar en un KQL Queryset conectado a kqldb_fraude (una instrucción a la vez,
+// o seleccionando cada bloque y presionando Run).
+// =====================================================================
+
+// ---- Tabla de llegada (la llena el Eventstream)
+.create-merge table Transacciones (
+    id_transaccion: string,
+    ts: datetime,
+    id_cliente: string,
+    id_tarjeta: string,
+    monto_pen: real,
+    canal: string,
+    mcc: string,
+    id_comercio: string,
+    pais: string,
+    lat: real,
+    lon: real,
+    device_id: string,
+    es_dispositivo_nuevo: bool,
+    patron_simulado: string
+)
+
+// Mapeo JSON (el Eventstream puede usarlo o crear el suyo al configurar el destino)
+.create-or-alter table Transacciones ingestion json mapping "map_transacciones"
+```
+[
+  {"column": "id_transaccion",       "path": "$.id_transaccion"},
+  {"column": "ts",                   "path": "$.ts"},
+  {"column": "id_cliente",           "path": "$.id_cliente"},
+  {"column": "id_tarjeta",           "path": "$.id_tarjeta"},
+  {"column": "monto_pen",            "path": "$.monto_pen"},
+  {"column": "canal",                "path": "$.canal"},
+  {"column": "mcc",                  "path": "$.mcc"},
+  {"column": "id_comercio",          "path": "$.id_comercio"},
+  {"column": "pais",                 "path": "$.pais"},
+  {"column": "lat",                  "path": "$.lat"},
+  {"column": "lon",                  "path": "$.lon"},
+  {"column": "device_id",            "path": "$.device_id"},
+  {"column": "es_dispositivo_nuevo", "path": "$.es_dispositivo_nuevo"},
+  {"column": "patron_simulado",      "path": "$.patron_simulado"}
+]
+```
+
+// Retención: 30 días en caliente (el histórico se replica a OneLake, ver paso 6 del README)
+.alter-merge table Transacciones policy retention softdelete = 30d recoverability = disabled
+
+.alter table Transacciones policy caching hot = 7d
+
+// ingestion_time() (habilitado por defecto) permite medir la latencia evento → consulta
+
+// ---- Perfil del cliente (vista materializada: se mantiene sola al llegar datos)
+.create materialized-view with (backfill = true) mv_perfil_cliente on table Transacciones
+{
+    Transacciones
+    | summarize n_tx = count(),
+                monto_promedio = avg(monto_pen),
+                monto_max = max(monto_pen),
+                dispositivos = make_set(device_id, 20),
+                primera_tx = min(ts),
+                ultima_tx = max(ts)
+      by id_cliente
+}
+
+// ---- Agregado de monitoreo cada minuto por canal
+.create materialized-view with (backfill = true) mv_volumen_minuto on table Transacciones
+{
+    Transacciones
+    | summarize n_tx = count(), monto_pen = sum(monto_pen), clientes = dcount(id_cliente)
+      by canal, minuto = bin(ts, 1m)
+}
